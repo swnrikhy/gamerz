@@ -1,0 +1,70 @@
+name: Build Gamerz macOS DMG
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: x86_64-apple-darwin
+      - run: npm install
+      - run: node scripts/make-icon.mjs
+      - run: npx tauri icon src-tauri/icons/icon.png
+      - name: Test
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Build DMG
+        run: |
+          set -o pipefail
+          npx tauri build --target x86_64-apple-darwin --bundles dmg 2>&1 | tee build.log
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gamerz-macos-x64
+          if-no-files-found: error
+          path: src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
+      - name: Publish DMG to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="build-${{ github.run_number }}"
+          dmg=$(ls src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg)
+          named="Gamerz-0.1.0-macOS-x64.dmg"
+          cp "$dmg" "$named"
+          shasum -a 256 "$named" | tee "$named.sha256"
+          gh release view "$tag" >/dev/null 2>&1 || \
+            gh release create "$tag" --prerelease \
+              --title "Gamerz build ${{ github.run_number }}" \
+              --notes "DMG macOS Intel (x64) belum ditandatangani Apple: buka DMG, seret Gamerz ke Applications, klik kanan Open pertama kali."
+          gh release upload "$tag" "$named" "$named.sha256" --clobber
+      - name: Report build failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "Build x64 gagal di run ${{ github.run_number }}."
+            echo
+            echo '```'
+            tail -c 50000 build.log 2>/dev/null || echo "(build.log tidak ada; kegagalan sebelum langkah Build DMG)"
+            echo '```'
+          } > failure.md
+          gh issue create \
+            --title "CI gagal: build x64 run ${{ github.run_number }}" \
+            --body-file failure.md

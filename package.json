@@ -1,1 +1,13 @@
-{"description":"Jembatan Muse ke Roblox Studio di Mac lewat Tailscale + StudioMCP.","devDependencies":{"@tauri-apps/cli":"^2"},"name":"gamerz","private":true,"scripts":{"tauri":"tauri"},"type":"module","version":"0.1.0"}
+{
+  "description": "Jembatan Muse ke Roblox Studio di Mac lewat Tailscale + StudioMCP.",
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  },
+  "name": "gamerz",
+  "private": true,
+  "scripts": {
+    "tauri": "tauri"
+  },
+  "type": "module",
+  "version": "0.1.1"
+}

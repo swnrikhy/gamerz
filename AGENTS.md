@@ -7,7 +7,10 @@ to the StudioMCP binary bundled with Roblox Studio
 (`/Applications/RobloxStudio.app/Contents/MacOS/StudioMCP`, stdio).
 UI is informal Indonesian; code/comments/docs (except README) are
 English. Separate app from Z Deck — never overwrite it; bundle id
-`app.gamerz.desktop`.
+`app.gamerz.desktop`. Since 0.1.1 the app is **Gamerz 2**
+(productName), installed side by side with Gamerz 0.1.0; same
+bundle id so the token/data carry over, same port 8765 so the
+old app must be closed before the new one can listen.
 
 ## Locked decisions
 
@@ -18,7 +21,14 @@ English. Separate app from Z Deck — never overwrite it; bundle id
   "send token" flow.
 - **Bind narrow:** localhost + detected tailnet IPs (100.64.0.0/10)
   only, never 0.0.0.0. `/mcp` always requires the token
-  (Bearer or X-API-Key); `/health` is minimal and tokenless.
+  (Bearer or X-API-Key); `/` and `/health` are minimal and
+  tokenless. Accept threads stop on generation change only —
+  never gate them on a flag set after spawn (0.1.0 bug: listener
+  threads could exit immediately while the UI claimed the tailnet
+  address was bound, so Tailscale connections got empty replies).
+  A watcher rebinds when the tailnet address appears/changes or
+  a bind failed; partial-bind failures surface as a UI warning,
+  and "ready" requires the tailnet address actually bound.
 - **Secrets:** token file 0600 in app data; token never reaches
   logs or the activity feed; activity shows method/tool name only,
   never script bodies or arguments.

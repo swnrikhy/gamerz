@@ -137,9 +137,16 @@ struct Activity {
 struct AppState {
     data_dir: PathBuf,
     token: Mutex<String>,
+    /// Bridge benar-benar sedang mendengar (ada listener hidup).
     bridge_on: AtomicBool,
+    /// Pengguna ingin bridge nyala; watcher menyalakan ulang bila
+    /// alamat tailnet muncul/berubah atau bind sempat gagal.
+    bridge_wanted: AtomicBool,
     bridge_gen: AtomicU64,
+    /// Serialisasi start/stop/restart bridge (UI vs watcher).
+    bridge_lock: Mutex<()>,
     bound: Mutex<Vec<String>>,
+    bridge_warning: Mutex<Option<String>>,
     activity: Mutex<Vec<Activity>>,
     last_request_at: Mutex<Option<u64>>,
     mcp_ok_at: Mutex<Option<u64>>,
@@ -281,7 +288,7 @@ fn initialize_params() -> Value {
     json!({
         "protocolVersion": "2025-03-26",
         "capabilities": {},
-        "clientInfo": {"name": "gamerz", "version": "0.1.0"}
+        "clientInfo": {"name": "gamerz", "version": "0.1.1"}
     })
 }
 
@@ -452,28 +459,131 @@ fn http_respond(stream: &mut TcpStream, code: u16, body: &str) {
         405 => "Method Not Allowed",
         _ => "Error",
     };
+    let allow = if code == 405 {
+        "Allow: POST\r\n"
+    } else {
+        ""
+    };
     let resp = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{allow}Connection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+}
+
+/// Akhir header HTTP: terima CRLF maupun LF polos (client sederhana
+/// kadang hanya kirim \n\n; menunggu \r\n\r\n bikin koneksi terasa
+/// kosong/menggantung). Return (posisi mulai terminator, panjangnya).
+fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
+    let crlf = find_subslice(buf, b"\r\n\r\n").map(|p| (p, 4));
+    let lf = find_subslice(buf, b"\n\n").map(|p| (p, 2));
+    match (crlf, lf) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Ukuran chunk dari baris chunked transfer-encoding (boleh ada
+/// ekstensi ";..."). None bila tidak valid.
+fn parse_chunk_size(line: &str) -> Option<usize> {
+    let hex = line.trim().split(';').next()?.trim();
+    usize::from_str_radix(hex, 16).ok()
+}
+
+/// Baca body chunked dari reader (sudah termasuk sisa buffer awal).
+/// Return None bila format rusak / melebihi batas.
+fn read_chunked_body(reader: &mut impl Read, limit: usize) -> Option<Vec<u8>> {
+    let mut body: Vec<u8> = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        // Satu baris ukuran chunk.
+        let mut line: Vec<u8> = Vec::new();
+        loop {
+            match reader.read(&mut byte) {
+                Ok(0) => return None,
+                Ok(_) => {
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                    line.push(byte[0]);
+                    if line.len() > 128 {
+                        return None;
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+        let size = parse_chunk_size(&String::from_utf8_lossy(&line))?;
+        if size == 0 {
+            // Trailer sampai baris kosong; abaikan isinya (terbatas).
+            let mut trailer_bytes = 0usize;
+            let mut prev_empty = true;
+            loop {
+                match reader.read(&mut byte) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        trailer_bytes += 1;
+                        if trailer_bytes > 16 * 1024 {
+                            return None;
+                        }
+                        if byte[0] == b'\n' {
+                            if prev_empty {
+                                break;
+                            }
+                            prev_empty = true;
+                        } else if byte[0] != b'\r' {
+                            prev_empty = false;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            return Some(body);
+        }
+        if body.len() + size > limit {
+            return None;
+        }
+        let mut chunk = vec![0u8; size];
+        reader.read_exact(&mut chunk).ok()?;
+        body.extend_from_slice(&chunk);
+        // CRLF (atau LF) sesudah chunk.
+        let mut crlf = [0u8; 2];
+        match reader.read(&mut crlf[..1]) {
+            Ok(1) if crlf[0] == b'\r' => {
+                let _ = reader.read(&mut crlf[1..]);
+            }
+            Ok(1) if crlf[0] == b'\n' => {}
+            _ => return None,
+        }
+    }
 }
 
 fn handle_conn(state: Arc<AppState>, mut stream: TcpStream, source: &'static str) {
     let started = Instant::now();
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     // Baca header.
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
     let header_end;
     loop {
         match stream.read(&mut chunk) {
-            Ok(0) => return,
+            Ok(0) => {
+                // Probe kosong: tutup diam-diam. Data sebagian tapi
+                // header tidak lengkap: balas 400, jangan kosong.
+                if !buf.is_empty() {
+                    http_respond(&mut stream, 400, "{\"error\":\"header tidak lengkap\"}");
+                }
+                return;
+            }
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
-                if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
-                    header_end = pos + 4;
+                if let Some((pos, len)) = find_header_end(&buf) {
+                    header_end = pos + len;
                     break;
                 }
                 if buf.len() > 64 * 1024 {
@@ -481,7 +591,12 @@ fn handle_conn(state: Arc<AppState>, mut stream: TcpStream, source: &'static str
                     return;
                 }
             }
-            Err(_) => return,
+            Err(_) => {
+                if !buf.is_empty() {
+                    http_respond(&mut stream, 400, "{\"error\":\"header tidak lengkap\"}");
+                }
+                return;
+            }
         }
     }
     let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
@@ -496,6 +611,18 @@ fn handle_conn(state: Arc<AppState>, mut stream: TcpStream, source: &'static str
             Some((k.trim().to_string(), v.trim().to_string()))
         })
         .collect();
+    // Client yang kirim "Expect: 100-continue" menunggu balasan ini
+    // sebelum mengirim body; tanpa ini request menggantung.
+    if headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("expect") && v.eq_ignore_ascii_case("100-continue")
+    }) {
+        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = stream.flush();
+    }
+    let chunked = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("transfer-encoding")
+            && v.to_ascii_lowercase().contains("chunked")
+    });
     let content_length: usize = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
@@ -505,25 +632,40 @@ fn handle_conn(state: Arc<AppState>, mut stream: TcpStream, source: &'static str
         http_respond(&mut stream, 400, "{\"error\":\"body terlalu besar\"}");
         return;
     }
-    let mut body: Vec<u8> = buf[header_end..].to_vec();
-    while body.len() < content_length {
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => body.extend_from_slice(&chunk[..n]),
-            Err(_) => break,
+    let initial: Vec<u8> = buf[header_end..].to_vec();
+    let body: Vec<u8> = if chunked {
+        let mut reader = std::io::Cursor::new(initial).chain(&mut stream);
+        match read_chunked_body(&mut reader, 8 * 1024 * 1024) {
+            Some(b) => b,
+            None => {
+                http_respond(&mut stream, 400, "{\"error\":\"body chunked tidak valid\"}");
+                return;
+            }
         }
-    }
-    body.truncate(content_length);
+    } else {
+        let mut body = initial;
+        while body.len() < content_length {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => body.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+        }
+        body.truncate(content_length);
+        body
+    };
     let route = path.split('?').next().unwrap_or("/");
 
-    if route == "/health" && method == "GET" {
+    if (route == "/health" || route == "/") && (method == "GET" || method == "HEAD") {
         let body = json!({
             "ok": true,
             "app": "gamerz",
-            "version": "0.1.0",
+            "version": "0.1.1",
             "bridge": state.bridge_on.load(Ordering::SeqCst),
+            "bound": lock(&state.bound).clone(),
             "studio_mcp_present": Path::new(STUDIO_MCP).exists(),
             "studio_running": studio_running(),
+            "mcp_endpoint": "/mcp",
         })
         .to_string();
         http_respond(&mut stream, 200, &body);
@@ -613,26 +755,68 @@ fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-fn start_bridge(state: &Arc<AppState>) -> Result<Vec<String>, String> {
-    let gen = state.bridge_gen.fetch_add(1, Ordering::SeqCst) + 1;
-    let tailnet = tailnet_info();
-    let mut addrs: Vec<(IpAddr, &'static str)> =
-        vec![(IpAddr::V4(Ipv4Addr::LOCALHOST), "lokal")];
-    for ip in &tailnet.ips {
-        addrs.push((IpAddr::V4(*ip), "tailnet"));
+/// Alamat yang harus didengarkan bridge: localhost + IP tailnet
+/// saja, tidak pernah 0.0.0.0 (tidak dibuka ke LAN/internet umum).
+fn bridge_addrs(tailnet_ips: &[Ipv4Addr]) -> Vec<(IpAddr, &'static str)> {
+    let mut addrs = vec![(IpAddr::V4(Ipv4Addr::LOCALHOST), "lokal")];
+    for ip in tailnet_ips {
+        if is_tailnet_ip(*ip) && !addrs.iter().any(|(a, _)| *a == IpAddr::V4(*ip)) {
+            addrs.push((IpAddr::V4(*ip), "tailnet"));
+        }
     }
-    let mut bound = Vec::new();
-    let mut last_err = String::new();
-    for (ip, source) in addrs {
+    addrs
+}
+
+fn desired_bound() -> Vec<String> {
+    bridge_addrs(&tailnet_info().ips)
+        .iter()
+        .map(|(ip, _)| format!("{ip}:{BRIDGE_PORT}"))
+        .collect()
+}
+
+/// Bind satu alamat, ulangi sebentar bila port masih dilepas
+/// listener lama (restart/toggle cepat).
+fn bind_with_retry(ip: IpAddr) -> Result<TcpListener, std::io::Error> {
+    let mut last: Option<std::io::Error> = None;
+    for attempt in 0..10 {
         match TcpListener::bind((ip, BRIDGE_PORT)) {
+            Ok(listener) => return Ok(listener),
+            Err(e) => {
+                let in_use = e.kind() == std::io::ErrorKind::AddrInUse;
+                last = Some(e);
+                if !in_use || attempt == 9 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        }
+    }
+    Err(last.unwrap())
+}
+
+/// Nyalakan bridge. Pemanggil harus memegang bridge_lock.
+fn start_bridge_locked(state: &Arc<AppState>) -> Result<Vec<String>, String> {
+    state.bridge_wanted.store(true, Ordering::SeqCst);
+    let gen = state.bridge_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let addrs = bridge_addrs(&tailnet_info().ips);
+    // PENTING: bridge_on dinyalakan SEBELUM thread accept dibuat.
+    // Versi lama menyalakannya sesudah spawn, jadi thread accept
+    // bisa melihat bridge_on=false lalu langsung berhenti dan
+    // menutup listener-nya, padahal UI mengaku "dengar di
+    // 100.x:8765". Dari Tailscale hasilnya koneksi kosong/putus.
+    // Thread accept sekarang hanya berhenti bila generasinya
+    // diganti (stop/restart), bukan membaca bridge_on.
+    state.bridge_on.store(true, Ordering::SeqCst);
+    let mut bound = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
+    for (ip, source) in addrs {
+        match bind_with_retry(ip) {
             Ok(listener) => {
                 let _ = listener.set_nonblocking(true);
                 bound.push(format!("{ip}:{BRIDGE_PORT}"));
                 let st = state.clone();
                 std::thread::spawn(move || loop {
-                    if st.bridge_gen.load(Ordering::SeqCst) != gen
-                        || !st.bridge_on.load(Ordering::SeqCst)
-                    {
+                    if st.bridge_gen.load(Ordering::SeqCst) != gen {
                         break;
                     }
                     match listener.accept() {
@@ -641,29 +825,87 @@ fn start_bridge(state: &Arc<AppState>) -> Result<Vec<String>, String> {
                             std::thread::spawn(move || handle_conn(st2, stream, source));
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(120));
+                            std::thread::sleep(Duration::from_millis(80));
                         }
                         Err(_) => std::thread::sleep(Duration::from_millis(300)),
                     }
                 });
             }
-            Err(e) => last_err = format!("{ip}:{BRIDGE_PORT} gagal: {e}"),
+            Err(e) => failures.push(format!("{ip}:{BRIDGE_PORT} gagal: {e}")),
         }
     }
     if bound.is_empty() {
-        return Err(format!(
-            "Bridge gagal jalan. Port {BRIDGE_PORT} mungkin dipakai aplikasi lain. {last_err}"
-        ));
+        state.bridge_on.store(false, Ordering::SeqCst);
+        *lock(&state.bound) = Vec::new();
+        let msg = format!(
+            "Bridge gagal jalan. Port {BRIDGE_PORT} mungkin dipakai Gamerz versi lama yang masih terbuka — tutup dulu versi lamanya. {}",
+            failures.join("; ")
+        );
+        *lock(&state.bridge_warning) = Some(msg.clone());
+        return Err(msg);
     }
-    state.bridge_on.store(true, Ordering::SeqCst);
     *lock(&state.bound) = bound.clone();
+    *lock(&state.bridge_warning) = if failures.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "Sebagian alamat gagal didengarkan: {}. Akses lewat alamat itu belum bisa; watcher akan coba lagi.",
+            failures.join("; ")
+        ))
+    };
     Ok(bound)
 }
 
-fn stop_bridge(state: &AppState) {
-    state.bridge_on.store(false, Ordering::SeqCst);
+fn start_bridge(state: &Arc<AppState>) -> Result<Vec<String>, String> {
+    let _guard = lock(&state.bridge_lock);
+    start_bridge_locked(state)
+}
+
+/// Matikan listener generasi sekarang. Pemanggil memegang bridge_lock.
+fn stop_listeners_locked(state: &AppState) {
     state.bridge_gen.fetch_add(1, Ordering::SeqCst);
+    state.bridge_on.store(false, Ordering::SeqCst);
     lock(&state.bound).clear();
+}
+
+fn stop_bridge(state: &AppState) {
+    let _guard = lock(&state.bridge_lock);
+    state.bridge_wanted.store(false, Ordering::SeqCst);
+    stop_listeners_locked(state);
+    *lock(&state.bridge_warning) = None;
+}
+
+/// Watcher: bridge harus tetap bisa diakses lewat Tailscale walau
+/// Gamerz dibuka sebelum Tailscale nyambung, IP tailnet berubah,
+/// atau bind awal sempat gagal (mis. versi lama masih terbuka).
+/// Jalan terus selama aplikasi hidup; hanya bertindak bila
+/// pengguna ingin bridge nyala.
+fn spawn_bridge_watcher(state: Arc<AppState>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(5));
+        if !state.bridge_wanted.load(Ordering::SeqCst) {
+            continue;
+        }
+        let desired = desired_bound();
+        let current = lock(&state.bound).clone();
+        let healthy = state.bridge_on.load(Ordering::SeqCst) && current == desired;
+        if healthy {
+            continue;
+        }
+        let _guard = lock(&state.bridge_lock);
+        // Cek ulang di dalam lock: UI mungkin baru mematikan bridge.
+        if !state.bridge_wanted.load(Ordering::SeqCst) {
+            continue;
+        }
+        let current = lock(&state.bound).clone();
+        if state.bridge_on.load(Ordering::SeqCst) && current == desired {
+            continue;
+        }
+        stop_listeners_locked(&state);
+        // Beri waktu thread accept lama melepas listener/port.
+        std::thread::sleep(Duration::from_millis(350));
+        let _ = start_bridge_locked(&state);
+    });
 }
 
 // ---------------------------------------------------------------- UI state
@@ -685,6 +927,7 @@ struct UiState {
     checks: Vec<Check>,
     bridge_on: bool,
     bound: Vec<String>,
+    bridge_warning: Option<String>,
     port: u16,
     token: String,
     magic_dns: Option<String>,
@@ -703,6 +946,14 @@ fn build_ui_state(state: &AppState) -> UiState {
     let tailnet = tailnet_info();
     let ts_connected = !tailnet.ips.is_empty();
     let bridge_on = state.bridge_on.load(Ordering::SeqCst);
+    let bridge_warning = lock(&state.bridge_warning).clone();
+    let bound_now = lock(&state.bound).clone();
+    // Bridge dianggap siap dari Tailscale hanya bila alamat tailnet
+    // benar-benar ikut didengarkan, bukan sekadar terdeteksi.
+    let tailnet_bound = tailnet
+        .ips
+        .iter()
+        .any(|ip| bound_now.contains(&format!("{ip}:{BRIDGE_PORT}")));
     let last_request = *lock(&state.last_request_at);
 
     let checks = vec![
@@ -797,11 +1048,28 @@ fn build_ui_state(state: &AppState) -> UiState {
         Check {
             id: "bridge".into(),
             title: "Bridge Gamerz jalan".into(),
-            status: if bridge_on { "ok" } else { "bad" }.into(),
-            detail: if bridge_on {
-                format!("Dengar di {}", lock(&state.bound).join(", "))
+            status: if bridge_on && (tailnet_bound || !ts_connected) && bridge_warning.is_none() {
+                "ok"
+            } else if bridge_on {
+                "warn"
             } else {
-                "Bridge lagi mati. Nyalakan saklar di bawah.".into()
+                "bad"
+            }
+            .into(),
+            detail: if bridge_on {
+                match &bridge_warning {
+                    Some(w) => format!("Dengar di {}. {w}", bound_now.join(", ")),
+                    None if ts_connected && !tailnet_bound => format!(
+                        "Dengar di {}, tapi alamat Tailscale belum ikut didengarkan. Watcher lagi coba lagi; pastikan Gamerz versi lama sudah ditutup.",
+                        bound_now.join(", ")
+                    ),
+                    None => format!("Dengar di {}", bound_now.join(", ")),
+                }
+            } else {
+                match &bridge_warning {
+                    Some(w) => w.clone(),
+                    None => "Bridge lagi mati. Nyalakan saklar di bawah.".into(),
+                }
             },
             action: Some("toggle_bridge".into()),
             action_label: Some(if bridge_on { "Matikan" } else { "Nyalakan" }.into()),
@@ -824,13 +1092,15 @@ fn build_ui_state(state: &AppState) -> UiState {
         .filter(|c| c.status == "bad")
         .map(|c| c.title.as_str())
         .collect();
-    let ready = blockers.is_empty() && ts_connected && mcp_ok;
+    let ready = blockers.is_empty() && ts_connected && mcp_ok && tailnet_bound;
     let ready_reason = if ready {
         "Semua beres. Muse bisa bangun di Studio lewat jembatan ini.".to_string()
     } else if !blockers.is_empty() {
         format!("Masih kurang: {}.", blockers.join(", "))
     } else if !mcp_ok {
         "Tinggal buktiin StudioMCP: buka Studio, aktifkan MCP, klik Tes StudioMCP.".to_string()
+    } else if ts_connected && !tailnet_bound {
+        "Bridge belum dengar di alamat Tailscale. Tutup Gamerz versi lama kalau masih terbuka; watcher akan coba lagi sendiri.".to_string()
     } else {
         "Tinggal hubungkan Tailscale biar Muse bisa masuk.".to_string()
     };
@@ -842,7 +1112,8 @@ fn build_ui_state(state: &AppState) -> UiState {
         ready_reason,
         checks,
         bridge_on,
-        bound: lock(&state.bound).clone(),
+        bound: bound_now,
+        bridge_warning,
         port: BRIDGE_PORT,
         token: lock(&state.token).clone(),
         magic_dns: tailnet.magic_dns.clone(),
@@ -1060,8 +1331,11 @@ pub fn run() {
                 data_dir,
                 token: Mutex::new(String::new()),
                 bridge_on: AtomicBool::new(false),
+                bridge_wanted: AtomicBool::new(false),
                 bridge_gen: AtomicU64::new(0),
+                bridge_lock: Mutex::new(()),
                 bound: Mutex::new(Vec::new()),
+                bridge_warning: Mutex::new(None),
                 activity: Mutex::new(Vec::new()),
                 last_request_at: Mutex::new(None),
                 mcp_ok_at: Mutex::new(None),
@@ -1071,7 +1345,10 @@ pub fn run() {
             let token = state.load_or_create_token();
             *lock(&state.token) = token;
             // Bridge langsung nyala; saklar di UI bisa matikan.
+            // Watcher menjaga alamat tailnet tetap ikut didengarkan
+            // walau Tailscale baru nyambung sesudah Gamerz dibuka.
             let _ = start_bridge(&state);
+            spawn_bridge_watcher(state.clone());
             app.manage(state);
             Ok(())
         })
@@ -1147,5 +1424,42 @@ mod tests {
         let e = jsonrpc_error(json!(7), -32000, "gagal");
         assert_eq!(e["id"], json!(7));
         assert_eq!(e["error"]["code"], json!(-32000));
+    }
+
+    #[test]
+    fn bridge_addrs_localhost_plus_tailnet_only() {
+        let addrs = bridge_addrs(&[
+            Ipv4Addr::new(100, 123, 58, 86),
+            Ipv4Addr::new(192, 168, 1, 5),
+            Ipv4Addr::new(100, 123, 58, 86),
+        ]);
+        let ips: Vec<IpAddr> = addrs.iter().map(|(ip, _)| *ip).collect();
+        assert_eq!(
+            ips,
+            vec![
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V4(Ipv4Addr::new(100, 123, 58, 86)),
+            ]
+        );
+        assert!(!ips.contains(&IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+    }
+
+    #[test]
+    fn header_end_crlf_and_lf() {
+        assert_eq!(find_header_end(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"), Some((23, 4)));
+        assert_eq!(find_header_end(b"GET / HTTP/1.1\nHost: x\n\n"), Some((22, 2)));
+        assert_eq!(find_header_end(b"GET / HTTP/1.1\r\nHost: x\r\n"), None);
+    }
+
+    #[test]
+    fn chunked_body_decodes() {
+        let raw = b"5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nX-Trailer: y\r\n\r\n";
+        let mut reader = std::io::Cursor::new(raw.to_vec());
+        assert_eq!(
+            read_chunked_body(&mut reader, 1024).as_deref(),
+            Some(&b"hello world"[..])
+        );
+        assert_eq!(parse_chunk_size("a"), Some(10));
+        assert_eq!(parse_chunk_size("zz"), None);
     }
 }

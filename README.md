@@ -1,4 +1,4 @@
-# Gamerz
+# Gamerz 2 (0.1.1)
 
 Jembatan biar **Muse bisa bangun model/script langsung di Roblox Studio**
 di Mac kamu. Konsepnya mirip MuStudio (Windows), ini versi Mac Intel.
@@ -11,9 +11,10 @@ semua request di panel Aktivitas.
 
 ## Cara pasang (tanpa npm, tanpa Terminal)
 
-1. Unduh `Gamerz-0.1.0-macOS-x64.dmg` dari halaman Releases.
-2. Buka DMG-nya, seret **Gamerz** ke folder **Applications**.
-3. Pertama kali buka: **klik kanan ikon Gamerz > Open** (aplikasi
+1. Unduh DMG Gamerz 2 dari halaman Releases (build terbaru).
+2. Buka DMG-nya, seret **Gamerz 2** ke folder **Applications**. Ini berdampingan dengan Gamerz lama, tidak menimpanya.
+3. **Tutup Gamerz lama dulu** sebelum membuka Gamerz 2 — port bridge-nya sama (8765), jadi tidak bisa jalan barengan. Token tetap sama.
+4. Pertama kali buka: **klik kanan ikon Gamerz 2 > Open** (aplikasi
    belum ditandatangani Apple, jadi macOS minta konfirmasi sekali).
    Kalau tetap diblokir: System Settings > Privacy & Security >
    Open Anyway.
@@ -50,12 +51,15 @@ Buka Gamerz, ikuti checklist-nya. Intinya:
 - `GET /health` tanpa token hanya kasih info minimal (aplikasi
   hidup / StudioMCP ada), tidak ada data sensitif.
 
-## Batas jujur (versi 0.1.0)
+## Batas jujur (versi 0.1.1)
 
-- **Belum terbukti di Mac pemilik**: StudioMCP menjawab, Tailscale
-  nyambung, dan Muse masuk dari luar — ketiganya baru terbukti
-  setelah langkah setup di atas dijalankan di Mac tersebut. Yang
-  sudah terbukti: aplikasi ter-compile di CI dan unit test lolos.
+- **Sudah terbukti di Mac pemilik (0.1.0)**: StudioMCP menjawab
+  (49 tool) dan Tailscale terhubung. **Belum terbukti**: Muse
+  masuk dari luar lewat bridge — 0.1.0 gagal di situ (koneksi dari
+  Tailscale kosong/putus). 0.1.1 memperbaiki thread listener yang
+  bisa mati sendiri, rebind otomatis alamat tailnet, dan parsing
+  HTTP (100-continue/chunked); buktinya baru ada setelah dicoba
+  lagi dari Muse lain lewat Tailscale.
 - Deteksi "MCP aktif" tidak bisa dibaca langsung dari Studio;
   statusnya dianggap beres setelah Tes StudioMCP / request pertama
   berhasil.
@@ -72,7 +76,8 @@ repo teks saja.
 
 Endpoint bridge:
 
-- `GET /health` — tanpa token, info minimal.
+- `GET /` atau `GET /health` — tanpa token, info minimal
+  (termasuk alamat yang benar-benar didengarkan).
 - `POST /mcp` — token via `Authorization: Bearer <token>` atau
   `X-API-Key: <token>`, body JSON-RPC MCP diteruskan ke StudioMCP
   (stdio), respons dikembalikan apa adanya.

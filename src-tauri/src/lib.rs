@@ -389,9 +389,10 @@ fn studio_running() -> bool {
 
 fn tailscale_cli() -> Option<PathBuf> {
     let candidates = [
-        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
         "/usr/local/bin/tailscale",
         "/opt/homebrew/bin/tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
     ];
     for c in candidates {
         if Path::new(c).exists() {
@@ -414,7 +415,7 @@ struct Tailnet {
 fn tailnet_info() -> Tailnet {
     let mut info = Tailnet::default();
     if let Some(cli) = tailscale_cli() {
-        if let Ok(out) = Command::new(&cli).args(["status", "--json"]).output() {
+        if let Ok(out) = Command::new(&cli).env("TAILSCALE_BE_CLI", "1").args(["status", "--json"]).output() {
             if let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) {
                 if let Some(self_node) = v.get("Self") {
                     if let Some(ips) = self_node.get("TailscaleIPs").and_then(Value::as_array) {
@@ -438,7 +439,7 @@ fn tailnet_info() -> Tailnet {
             }
         }
         if info.ips.is_empty() {
-            if let Ok(out) = Command::new(&cli).args(["ip", "-4"]).output() {
+            if let Ok(out) = Command::new(&cli).env("TAILSCALE_BE_CLI", "1").args(["ip", "-4"]).output() {
                 let text = String::from_utf8_lossy(&out.stdout);
                 info.ips = parse_ipv4s(&text)
                     .into_iter()
@@ -470,6 +471,12 @@ fn run_command_timeout(
     timeout: Duration,
 ) -> Result<(bool, String), String> {
     let mut child = Command::new(program)
+        // Binary aplikasi Tailscale macOS memutuskan GUI vs CLI dari
+        // environment; dari aplikasi GUI tidak ada SHLVL/TERM/PS1,
+        // jadi tanpa ini ia membuka GUI kedua ("failed to start
+        // another instance already running") dan tidak menjawab CLI.
+        // Itu sebabnya MagicDNS tidak terdeteksi dan serve gagal.
+        .env("TAILSCALE_BE_CLI", "1")
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

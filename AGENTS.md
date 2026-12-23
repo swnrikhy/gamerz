@@ -26,6 +26,12 @@ old app must be closed before the new one can listen.
   (0.1.1 symptom: bridge answered once, then empty). Set
   `set_nonblocking(false)` on accept and in `handle_conn`, and retry
   WouldBlock reads instead of closing.
+- **Tailscale CLI needs `TAILSCALE_BE_CLI=1`:** the macOS app
+  binary picks GUI vs CLI from environment (SHLVL/TERM/PS1); from
+  a GUI app it launches a second GUI instance ("failed to start
+  another instance already running"), so `status --json` returns
+  nothing (MagicDNS undetected) and `serve` never runs. Set the
+  env on every tailscale invocation.
 - **Serve is automatic:** startup + watcher run
   `tailscale serve --bg http://127.0.0.1:8765` (with timeout) and
   verify via `serve status --json`; the owner never runs terminal

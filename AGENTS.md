@@ -53,3 +53,6 @@ cargo test --manifest-path src-tauri/Cargo.toml
 Real StudioMCP answers, Tailscale connection, and Muse entering
 from outside can only be proven on the owner's Mac. Report exactly
 what is proven vs not.
+- CI note: build-2 (2026-12-23) never acquired a macOS runner
+  ("job was not acquired by Runner of type hosted"); retrigger
+  with a new push instead of assuming a code failure.

@@ -1,0 +1,1 @@
+{"$schema":"../gen/schemas/desktop-schema.json","description":"Jendela utama Gamerz saja.","identifier":"default","permissions":["core:default"],"windows":["main"]}

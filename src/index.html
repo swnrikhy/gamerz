@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Gamerz</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header id="topbar">
+    <div class="brand-mark">Z</div>
+    <div>
+      <div class="brand-name">Gamerz</div>
+      <div class="brand-sub">Jembatan Muse ke Roblox Studio</div>
+    </div>
+    <span class="spacer"></span>
+    <button id="recheck" type="button">Cek lagi</button>
+  </header>
+
+  <main>
+    <section id="status-banner" class="banner warn">
+      <div id="status-big">Mengecek…</div>
+      <div id="status-reason">Sebentar ya, lagi lihat kondisi Mac ini.</div>
+      <label class="switch-row">
+        <span>Bridge (jembatan ke Muse)</span>
+        <input id="bridge-switch" type="checkbox" />
+        <span id="bridge-label">mati</span>
+      </label>
+    </section>
+
+    <section class="card">
+      <h2>Checklist setup</h2>
+      <div id="checks"></div>
+    </section>
+
+    <section class="card">
+      <h2>Tes StudioMCP</h2>
+      <p class="hint">Tes paling penting di sisi Mac: Gamerz manggil StudioMCP langsung
+        (initialize + daftar tool). Kalau ini beres, sisanya tinggal jalur Tailscale.</p>
+      <button id="test-mcp" class="primary" type="button">Tes StudioMCP</button>
+      <div id="test-result" class="result" hidden></div>
+    </section>
+
+    <section class="card">
+      <h2>Alamat + token buat Muse</h2>
+      <p class="hint">Alamat Mac ini di Tailscale (MagicDNS):</p>
+      <div class="copy-row">
+        <code id="magic-dns">belum terdeteksi — hubungkan Tailscale dulu</code>
+        <button id="copy-dns" type="button">Salin</button>
+      </div>
+      <p class="hint">Biar Muse bisa masuk lewat HTTPS yang aman, aktifkan
+        <code>tailscale serve</code> sekali:</p>
+      <div class="copy-row">
+        <code id="serve-cmd">tailscale serve --bg http://127.0.0.1:8765</code>
+        <button id="copy-serve" type="button">Salin</button>
+        <button id="enable-serve" class="primary" type="button">Aktifkan serve</button>
+      </div>
+      <div id="serve-result" class="result" hidden></div>
+      <p class="hint">Token bridge (rahasia, jangan kirim lewat chat — nanti masuk lewat halaman aman):</p>
+      <div class="copy-row">
+        <code id="token">…</code>
+        <button id="copy-token" type="button">Salin</button>
+        <button id="regen-token" type="button">Buat ulang</button>
+      </div>
+      <p class="hint warn-text">Token jangan ditempel ke chat. Kasih alamat MagicDNS-nya ke Zoe,
+        tokennya nanti dimasukkan lewat halaman aman.</p>
+    </section>
+
+    <section class="card">
+      <h2>Aktivitas</h2>
+      <p class="hint">Request yang masuk ke bridge. Isi script tidak ditampilkan.</p>
+      <div id="activity"><p class="hint">Belum ada aktivitas.</p></div>
+    </section>
+
+    <section class="card">
+      <h2>Panduan singkat</h2>
+      <ol class="guide">
+        <li>Pasang <b>Roblox Studio</b>, buka, login akunmu.</li>
+        <li>Di Studio: <b>Assistant &gt; … &gt; Manage MCP Servers &gt; Enable Studio as MCP server</b>.</li>
+        <li>Klik <b>Tes StudioMCP</b> di atas sampai muncul daftar tool.</li>
+        <li>Pasang <b>Tailscale</b> (tailscale.com/download/mac), login pakai akunmu sendiri, nyalakan sampai <b>Connected</b>.</li>
+        <li>Klik <b>Aktifkan serve</b>, lalu kasih <b>alamat MagicDNS</b> Mac ini ke Zoe.</li>
+        <li>Token dimasukkan lewat <b>halaman aman</b> yang Zoe siapkan — bukan lewat chat.</li>
+        <li>Setelah itu Muse bisa bangun model/script langsung di Studio kamu. Pantau lewat Aktivitas.</li>
+      </ol>
+    </section>
+  </main>
+  <div id="toast" role="status" hidden></div>
+  <script src="main.js"></script>
+</body>
+</html>

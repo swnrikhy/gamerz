@@ -1,0 +1,45 @@
+# AGENTS.md — Gamerz
+
+Desktop app (Tauri 2, macOS Intel DMG via GitHub Actions) that
+bridges Muse to Roblox Studio: token-protected local HTTP bridge
+(port 8765, localhost + tailnet address only) forwards MCP JSON-RPC
+to the StudioMCP binary bundled with Roblox Studio
+(`/Applications/RobloxStudio.app/Contents/MacOS/StudioMCP`, stdio).
+UI is informal Indonesian; code/comments/docs (except README) are
+English. Separate app from Z Deck — never overwrite it; bundle id
+`app.gamerz.desktop`.
+
+## Locked decisions
+
+- **Token never travels through chat.** Muse reaches the bridge
+  over Tailscale; `tailscale serve` exposes it as HTTPS on the
+  MagicDNS name so the token can be entered through a secure
+  custom-connector page. The UI says this explicitly; do not add a
+  "send token" flow.
+- **Bind narrow:** localhost + detected tailnet IPs (100.64.0.0/10)
+  only, never 0.0.0.0. `/mcp` always requires the token
+  (Bearer or X-API-Key); `/health` is minimal and tokenless.
+- **Secrets:** token file 0600 in app data; token never reaches
+  logs or the activity feed; activity shows method/tool name only,
+  never script bodies or arguments.
+- **Honest status:** "MCP active" cannot be read from Studio
+  directly — it is proven only by a successful Tes StudioMCP /
+  request. Checklist states must not claim more than detection
+  proves. Never claim a DMG exists before CI publishes it.
+- Builds happen in GitHub Actions (`build-macos.yml`, x64 DMG, no
+  secrets); the owner runs no npm locally. Icons are generated in
+  CI from base64 (`scripts/make-icon.mjs`); repo stays text-only.
+
+## Verify before calling anything done
+
+```bash
+node --check src/main.js
+node --check scripts/make-icon.mjs
+cargo fmt --manifest-path src-tauri/Cargo.toml --check
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path src-tauri/Cargo.toml
+```
+
+Real StudioMCP answers, Tailscale connection, and Muse entering
+from outside can only be proven on the owner's Mac. Report exactly
+what is proven vs not.

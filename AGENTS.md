@@ -78,3 +78,9 @@ what is proven vs not.
 
 - CI note: build-4 (2026-12-23) also never published a release
   after ~18 minutes (runner queue); retriggered with a new push.
+
+- CI note: builds 4-6 (2026-12-23) did not publish releases
+  (macOS runner queue); retriggered again.
+
+- CI note: build retriggered 2026-12-24 at owner's request after
+  builds 4-6 published no release (macOS runner queue).

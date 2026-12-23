@@ -69,3 +69,6 @@ what is proven vs not.
 - CI note: build-2 (2026-12-23) never acquired a macOS runner
   ("job was not acquired by Runner of type hosted"); retrigger
   with a new push instead of assuming a code failure.
+
+- CI note: build-4 (2026-12-23) also never published a release
+  after ~18 minutes (runner queue); retriggered with a new push.

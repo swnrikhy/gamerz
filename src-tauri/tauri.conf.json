@@ -10,7 +10,7 @@
         "label": "main",
         "minHeight": 600,
         "minWidth": 640,
-        "title": "Gamerz 3",
+        "title": "Gamerz",
         "width": 880
       }
     ],
@@ -39,6 +39,6 @@
     ]
   },
   "identifier": "app.gamerz.desktop",
-  "productName": "Gamerz 3",
+  "productName": "Gamerz",
   "version": "0.1.2"
 }

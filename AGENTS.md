@@ -7,10 +7,10 @@ to the StudioMCP binary bundled with Roblox Studio
 (`/Applications/RobloxStudio.app/Contents/MacOS/StudioMCP`, stdio).
 UI is informal Indonesian; code/comments/docs (except README) are
 English. Separate app from Z Deck — never overwrite it; bundle id
-`app.gamerz.desktop`. Since 0.1.2 the app is **Gamerz 3**
-(productName), installed side by side with earlier versions; same
-bundle id so the token/data carry over, same port 8765 so the
-old app must be closed before the new one can listen.
+`app.gamerz.desktop`. Owner decision 2026-12-24: app name stays plain **Gamerz**
+(productName, no number suffix) and updates overwrite the old app
+in Applications; same bundle id so the token/data carry over,
+same port 8765 so the old app must be closed before installing.
 
 ## Locked decisions
 

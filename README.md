@@ -1,4 +1,4 @@
-# Gamerz 3 (0.1.2)
+# Gamerz (0.1.2)
 
 Jembatan biar **Muse bisa bangun model/script langsung di Roblox Studio**
 di Mac kamu. Konsepnya mirip MuStudio (Windows), ini versi Mac Intel.
@@ -11,10 +11,10 @@ semua request di panel Aktivitas.
 
 ## Cara pasang (tanpa npm, tanpa Terminal)
 
-1. Unduh DMG Gamerz 3 dari halaman Releases (build terbaru).
-2. Buka DMG-nya, seret **Gamerz 3** ke folder **Applications**. Ini berdampingan dengan Gamerz lama, tidak menimpanya.
-3. **Tutup Gamerz lama dulu** sebelum membuka Gamerz 3 — port bridge-nya sama (8765), jadi tidak bisa jalan barengan. Token tetap sama.
-4. Pertama kali buka: **klik kanan ikon Gamerz 3 > Open** (aplikasi
+1. Unduh DMG Gamerz dari halaman Releases (build terbaru).
+2. Buka DMG-nya, seret **Gamerz** ke folder **Applications**, pilih Replace/Ganti — update menimpa versi lama, token/data tetap.
+3. **Tutup Gamerz lama dulu** sebelum memasang — port bridge-nya sama (8765). Token tetap sama.
+4. Pertama kali buka: **klik kanan ikon Gamerz > Open** (aplikasi
    belum ditandatangani Apple, jadi macOS minta konfirmasi sekali).
    Kalau tetap diblokir: System Settings > Privacy & Security >
    Open Anyway.

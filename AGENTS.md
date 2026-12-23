@@ -7,8 +7,8 @@ to the StudioMCP binary bundled with Roblox Studio
 (`/Applications/RobloxStudio.app/Contents/MacOS/StudioMCP`, stdio).
 UI is informal Indonesian; code/comments/docs (except README) are
 English. Separate app from Z Deck — never overwrite it; bundle id
-`app.gamerz.desktop`. Since 0.1.1 the app is **Gamerz 2**
-(productName), installed side by side with Gamerz 0.1.0; same
+`app.gamerz.desktop`. Since 0.1.2 the app is **Gamerz 3**
+(productName), installed side by side with earlier versions; same
 bundle id so the token/data carry over, same port 8765 so the
 old app must be closed before the new one can listen.
 
@@ -19,6 +19,19 @@ old app must be closed before the new one can listen.
   MagicDNS name so the token can be entered through a secure
   custom-connector page. The UI says this explicitly; do not add a
   "send token" flow.
+- **Accepted sockets must be forced blocking:** the listener is
+  non-blocking for the accept loop and on macOS an accepted socket
+  can inherit that; a Tailscale request whose bytes have not arrived
+  yet then reads WouldBlock and the connection closes empty
+  (0.1.1 symptom: bridge answered once, then empty). Set
+  `set_nonblocking(false)` on accept and in `handle_conn`, and retry
+  WouldBlock reads instead of closing.
+- **Serve is automatic:** startup + watcher run
+  `tailscale serve --bg http://127.0.0.1:8765` (with timeout) and
+  verify via `serve status --json`; the owner never runs terminal
+  commands. Watcher anti-flapping: transient empty tailnet
+  detection never drops a bound tailnet listener; self-probe
+  `GET /health` on every bound address, restart after 2 failures.
 - **Bind narrow:** localhost + detected tailnet IPs (100.64.0.0/10)
   only, never 0.0.0.0. `/mcp` always requires the token
   (Bearer or X-API-Key); `/` and `/health` are minimal and

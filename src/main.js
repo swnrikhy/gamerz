@@ -15,6 +15,9 @@ const DEMO = {
   magic_dns: null,
   tailnet_ips: [],
   serve_command: "tailscale serve --bg http://127.0.0.1:8765",
+  serve_state: "belum",
+  serve_detail: "",
+  https_url: null,
   last_request_at: null,
   checks: [
     { id: "studio", title: "Roblox Studio terpasang", status: "ok", detail: "/Applications/RobloxStudio.app", action: "open_studio", action_label: "Buka Studio" },
@@ -73,9 +76,11 @@ function render() {
     btn.addEventListener("click", () => runAction(btn.dataset.action));
   }
 
-  $("magic-dns").textContent = state.magic_dns
-    ? `https://${state.magic_dns}`
-    : "belum terdeteksi — hubungkan Tailscale dulu";
+  $("magic-dns").textContent = state.https_url
+    ? state.https_url
+    : state.magic_dns
+      ? `https://${state.magic_dns} (HTTPS lagi diaktifkan otomatis…)`
+      : "belum terdeteksi — hubungkan Tailscale dulu";
   $("serve-cmd").textContent = state.serve_command;
   $("token").textContent = state.token;
 
@@ -103,6 +108,7 @@ async function refresh() {
 async function runAction(action) {
   if (busy) return;
   if (action === "test_mcp") return testMcp();
+  if (action === "enable_serve") return $("enable-serve").click();
   if (action === "toggle_bridge") {
     if (!invoke) return toast("Ini preview, saklarnya contoh saja.");
     busy = true;
@@ -163,7 +169,8 @@ $("bridge-switch").addEventListener("change", (e) => {
     .catch((err) => { toast(String(err)); refresh(); });
 });
 $("copy-dns").addEventListener("click", () => {
-  if (state?.magic_dns) copyText(`https://${state.magic_dns}`, "Alamat");
+  if (state?.https_url) copyText(state.https_url, "Alamat HTTPS");
+  else if (state?.magic_dns) copyText(`https://${state.magic_dns}`, "Alamat");
   else toast("Alamat belum ada, hubungkan Tailscale dulu.");
 });
 $("copy-serve").addEventListener("click", () => copyText(state?.serve_command || "", "Perintah"));

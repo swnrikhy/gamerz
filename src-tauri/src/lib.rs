@@ -152,6 +152,19 @@ struct AppState {
     mcp_ok_at: Mutex<Option<u64>>,
     mcp: Mutex<Option<McpProc>>,
     mcp_initialized: AtomicBool,
+    /// Status `tailscale serve` (HTTPS). Diisi watcher/startup;
+    /// pengguna tidak perlu menjalankan perintah terminal apa pun.
+    serve: Mutex<ServeStatus>,
+    serve_lock: Mutex<()>,
+}
+
+#[derive(Clone, Default)]
+struct ServeStatus {
+    /// "belum" | "aktif" | "gagal"
+    state: String,
+    detail: String,
+    https_url: Option<String>,
+    last_try: u64,
 }
 
 impl AppState {
@@ -288,7 +301,7 @@ fn initialize_params() -> Value {
     json!({
         "protocolVersion": "2025-03-26",
         "capabilities": {},
-        "clientInfo": {"name": "gamerz", "version": "0.1.1"}
+        "clientInfo": {"name": "gamerz", "version": env!("CARGO_PKG_VERSION")}
     })
 }
 
@@ -447,6 +460,136 @@ fn tailnet_info() -> Tailnet {
     info
 }
 
+// ---------------------------------------------------------------- serve HTTPS
+
+/// Jalankan perintah dengan batas waktu; perintah yang menggantung
+/// (mis. tailscale menunggu sesuatu) tidak boleh membekukan watcher/UI.
+fn run_command_timeout(
+    program: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<(bool, String), String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let out = child.wait_with_output().map_err(|e| e.to_string())?;
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                return Ok((out.status.success(), text));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "perintah {} {} tidak selesai dalam {} detik",
+                        program.display(),
+                        args.join(" "),
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+/// Dari JSON `tailscale serve status --json`, cari handler HTTPS yang
+/// mem-proxy ke bridge lokal. Return URL https-nya bila aktif.
+fn serve_https_url(status: &Value) -> Option<String> {
+    let web = status.get("Web")?.as_object()?;
+    let want = format!("http://127.0.0.1:{BRIDGE_PORT}");
+    for (hostport, cfg) in web {
+        if let Some(handlers) = cfg.get("Handlers").and_then(Value::as_object) {
+            for handler in handlers.values() {
+                if handler.get("Proxy").and_then(Value::as_str) == Some(want.as_str()) {
+                    let host = hostport.rsplit_once(':').map(|(h, _)| h).unwrap_or(hostport);
+                    return Some(format!("https://{host}"));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn check_serve(cli: &Path) -> Option<String> {
+    let (_, text) =
+        run_command_timeout(cli, &["serve", "status", "--json"], Duration::from_secs(10)).ok()?;
+    let v: Value = serde_json::from_str(text.trim()).ok()?;
+    serve_https_url(&v)
+}
+
+/// Pastikan `tailscale serve` aktif mem-proxy HTTPS -> bridge lokal.
+/// Dipanggil otomatis saat aplikasi dibuka dan oleh watcher; tombol
+/// "Aktifkan serve" hanya jalan pintas manual. Tanpa terminal.
+fn ensure_serve(state: &Arc<AppState>) -> Result<String, String> {
+    let _guard = lock(&state.serve_lock);
+    let cli = tailscale_cli().ok_or("Tailscale belum terpasang.")?;
+    if let Some(url) = check_serve(&cli) {
+        *lock(&state.serve) = ServeStatus {
+            state: "aktif".into(),
+            detail: format!("HTTPS aktif: {url}"),
+            https_url: Some(url.clone()),
+            last_try: now_secs(),
+        };
+        return Ok(format!("Serve sudah aktif. Bridge bisa diakses HTTPS di {url}"));
+    }
+    {
+        let mut st = lock(&state.serve);
+        st.last_try = now_secs();
+    }
+    let target = format!("http://127.0.0.1:{BRIDGE_PORT}");
+    let result = run_command_timeout(
+        &cli,
+        &["serve", "--bg", &target],
+        Duration::from_secs(25),
+    );
+    // Verifikasi dari status serve, bukan dari klaim perintahnya.
+    if let Some(url) = check_serve(&cli) {
+        *lock(&state.serve) = ServeStatus {
+            state: "aktif".into(),
+            detail: format!("HTTPS aktif: {url}"),
+            https_url: Some(url.clone()),
+            last_try: now_secs(),
+        };
+        return Ok(format!(
+            "Serve aktif. Bridge sekarang bisa diakses HTTPS di {url}"
+        ));
+    }
+    let detail = match result {
+        Ok((_, text)) => {
+            let t = text.trim();
+            if t.is_empty() {
+                "perintah serve selesai tapi statusnya belum menunjukkan proxy HTTPS".to_string()
+            } else {
+                t.chars().take(400).collect()
+            }
+        }
+        Err(e) => e,
+    };
+    let msg = format!(
+        "Serve belum aktif: {detail}. Kalau Tailscale minta HTTPS diaktifkan, buka admin console Tailscale > DNS > Enable HTTPS, lalu klik Aktifkan serve lagi."
+    );
+    *lock(&state.serve) = ServeStatus {
+        state: "gagal".into(),
+        detail: msg.clone(),
+        https_url: None,
+        last_try: now_secs(),
+    };
+    Err(msg)
+}
+
 // ---------------------------------------------------------------- bridge HTTP
 
 fn http_respond(stream: &mut TcpStream, code: u16, body: &str) {
@@ -564,6 +707,14 @@ fn read_chunked_body(reader: &mut impl Read, limit: usize) -> Option<Vec<u8>> {
 
 fn handle_conn(state: Arc<AppState>, mut stream: TcpStream, source: &'static str) {
     let started = Instant::now();
+    // PENTING: listener dibuat non-blocking untuk accept loop, dan di
+    // macOS socket hasil accept bisa ikut non-blocking. Kalau dibiarkan,
+    // read pertama yang datanya belum sampai (request dari Tailscale
+    // butuh waktu) langsung WouldBlock dan koneksi ditutup kosong —
+    // persis gejala "bridge tidak menjawab / kosong" dari Muse.
+    // Paksa blocking lagi di sini dan di accept loop.
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     // Baca header.
@@ -590,6 +741,13 @@ fn handle_conn(state: Arc<AppState>, mut stream: TcpStream, source: &'static str
                     http_respond(&mut stream, 400, "{\"error\":\"header terlalu besar\"}");
                     return;
                 }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                // Jangan tutup koneksi hanya karena data belum sampai.
+                if started.elapsed() > Duration::from_secs(30) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
             }
             Err(_) => {
                 if !buf.is_empty() {
@@ -648,6 +806,12 @@ fn handle_conn(state: Arc<AppState>, mut stream: TcpStream, source: &'static str
             match stream.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => body.extend_from_slice(&chunk[..n]),
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if started.elapsed() > Duration::from_secs(60) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
                 Err(_) => break,
             }
         }
@@ -660,7 +824,7 @@ fn handle_conn(state: Arc<AppState>, mut stream: TcpStream, source: &'static str
         let body = json!({
             "ok": true,
             "app": "gamerz",
-            "version": "0.1.1",
+            "version": env!("CARGO_PKG_VERSION"),
             "bridge": state.bridge_on.load(Ordering::SeqCst),
             "bound": lock(&state.bound).clone(),
             "studio_mcp_present": Path::new(STUDIO_MCP).exists(),
@@ -821,6 +985,12 @@ fn start_bridge_locked(state: &Arc<AppState>) -> Result<Vec<String>, String> {
                     }
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            // Socket accept bisa mewarisi non-blocking
+                            // dari listener di macOS; paksa blocking
+                            // supaya request Tailscale tidak ditutup
+                            // kosong sebelum datanya sampai.
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_nodelay(true);
                             let st2 = st.clone();
                             std::thread::spawn(move || handle_conn(st2, stream, source));
                         }
@@ -880,31 +1050,110 @@ fn stop_bridge(state: &AppState) {
 /// atau bind awal sempat gagal (mis. versi lama masih terbuka).
 /// Jalan terus selama aplikasi hidup; hanya bertindak bila
 /// pengguna ingin bridge nyala.
+/// Apakah bridge perlu di-restart? Aturan anti-flapping:
+/// - belum ada listener -> restart;
+/// - alamat tailnet yang terdeteksi belum ikut didengarkan -> restart;
+/// - deteksi tailnet sesaat kosong TIDAK boleh membuang listener
+///   tailnet yang sudah jalan (itu bikin bridge putus-nyambung);
+/// - self-probe /health gagal 2x berturut-turut -> restart.
+fn bridge_restart_needed(current: &[String], desired: &[String], probe_failures: u32) -> bool {
+    if current.is_empty() {
+        return true;
+    }
+    if probe_failures >= 2 {
+        return true;
+    }
+    desired
+        .iter()
+        .filter(|a| !a.starts_with("127.0.0.1:"))
+        .any(|a| !current.contains(a))
+}
+
+/// Probe diri sendiri: GET /health ke tiap alamat yang didengarkan.
+/// Membuktikan listener benar-benar menjawab, bukan sekadar ter-bind.
+/// Probe tidak dicatat sebagai aktivitas/request Muse.
+fn probe_bridge(bound: &[String]) -> bool {
+    if bound.is_empty() {
+        return false;
+    }
+    for addr in bound {
+        let sock: std::net::SocketAddr = match addr.parse() {
+            Ok(a) => a,
+            Err(_) => return false,
+        };
+        let mut stream = match TcpStream::connect_timeout(&sock, Duration::from_secs(3)) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+        if stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .is_err()
+        {
+            return false;
+        }
+        let mut resp = String::new();
+        if stream.read_to_string(&mut resp).is_err() {
+            return false;
+        }
+        if !resp.contains("200") || !resp.contains("\"ok\":true") {
+            return false;
+        }
+    }
+    true
+}
+
 fn spawn_bridge_watcher(state: Arc<AppState>) {
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(5));
-        if !state.bridge_wanted.load(Ordering::SeqCst) {
-            continue;
+    std::thread::spawn(move || {
+        let mut probe_failures: u32 = 0;
+        let mut last_serve_try: u64 = 0;
+        loop {
+            std::thread::sleep(Duration::from_secs(5));
+            if !state.bridge_wanted.load(Ordering::SeqCst) {
+                continue;
+            }
+            // HTTPS serve: coba otomatis, ulangi tiap ~30 detik
+            // sampai aktif. Pengguna tidak menjalankan terminal.
+            let serve_ok = lock(&state.serve).state == "aktif";
+            if !serve_ok && now_secs().saturating_sub(last_serve_try) >= 30 {
+                last_serve_try = now_secs();
+                let st = state.clone();
+                std::thread::spawn(move || {
+                    let _ = ensure_serve(&st);
+                });
+            }
+            let desired = desired_bound();
+            let current = lock(&state.bound).clone();
+            if state.bridge_on.load(Ordering::SeqCst) && !current.is_empty() {
+                if probe_bridge(&current) {
+                    probe_failures = 0;
+                } else {
+                    probe_failures += 1;
+                }
+            }
+            if !bridge_restart_needed(&current, &desired, probe_failures)
+                && state.bridge_on.load(Ordering::SeqCst)
+            {
+                continue;
+            }
+            let _guard = lock(&state.bridge_lock);
+            if !state.bridge_wanted.load(Ordering::SeqCst) {
+                continue;
+            }
+            let current = lock(&state.bound).clone();
+            if state.bridge_on.load(Ordering::SeqCst)
+                && !bridge_restart_needed(&current, &desired, probe_failures)
+            {
+                continue;
+            }
+            stop_listeners_locked(&state);
+            std::thread::sleep(Duration::from_millis(350));
+            if start_bridge_locked(&state).is_ok() {
+                probe_failures = 0;
+            }
         }
-        let desired = desired_bound();
-        let current = lock(&state.bound).clone();
-        let healthy = state.bridge_on.load(Ordering::SeqCst) && current == desired;
-        if healthy {
-            continue;
-        }
-        let _guard = lock(&state.bridge_lock);
-        // Cek ulang di dalam lock: UI mungkin baru mematikan bridge.
-        if !state.bridge_wanted.load(Ordering::SeqCst) {
-            continue;
-        }
-        let current = lock(&state.bound).clone();
-        if state.bridge_on.load(Ordering::SeqCst) && current == desired {
-            continue;
-        }
-        stop_listeners_locked(&state);
-        // Beri waktu thread accept lama melepas listener/port.
-        std::thread::sleep(Duration::from_millis(350));
-        let _ = start_bridge_locked(&state);
     });
 }
 
@@ -933,6 +1182,9 @@ struct UiState {
     magic_dns: Option<String>,
     tailnet_ips: Vec<String>,
     serve_command: String,
+    serve_state: String,
+    serve_detail: String,
+    https_url: Option<String>,
     activity: Vec<Activity>,
     last_request_at: Option<u64>,
 }
@@ -955,6 +1207,8 @@ fn build_ui_state(state: &AppState) -> UiState {
         .iter()
         .any(|ip| bound_now.contains(&format!("{ip}:{BRIDGE_PORT}")));
     let last_request = *lock(&state.last_request_at);
+    let serve = lock(&state.serve).clone();
+    let serve_ok = serve.state == "aktif" && serve.https_url.is_some();
 
     let checks = vec![
         Check {
@@ -1075,6 +1329,27 @@ fn build_ui_state(state: &AppState) -> UiState {
             action_label: Some(if bridge_on { "Matikan" } else { "Nyalakan" }.into()),
         },
         Check {
+            id: "serve".into(),
+            title: "HTTPS aktif (tailscale serve)".into(),
+            status: if serve_ok {
+                "ok"
+            } else if serve.state == "gagal" {
+                "warn"
+            } else {
+                "warn"
+            }
+            .into(),
+            detail: if serve_ok {
+                serve.detail.clone()
+            } else if serve.state == "gagal" {
+                serve.detail.clone()
+            } else {
+                "Lagi diaktifkan otomatis oleh Gamerz, tanpa terminal. Tunggu sebentar.".into()
+            },
+            action: Some("enable_serve".into()),
+            action_label: Some("Aktifkan serve".into()),
+        },
+        Check {
             id: "muse".into(),
             title: "Muse terhubung".into(),
             status: if last_request.is_some() { "ok" } else { "warn" }.into(),
@@ -1092,7 +1367,7 @@ fn build_ui_state(state: &AppState) -> UiState {
         .filter(|c| c.status == "bad")
         .map(|c| c.title.as_str())
         .collect();
-    let ready = blockers.is_empty() && ts_connected && mcp_ok && tailnet_bound;
+    let ready = blockers.is_empty() && ts_connected && mcp_ok && tailnet_bound && serve_ok;
     let ready_reason = if ready {
         "Semua beres. Muse bisa bangun di Studio lewat jembatan ini.".to_string()
     } else if !blockers.is_empty() {
@@ -1101,6 +1376,8 @@ fn build_ui_state(state: &AppState) -> UiState {
         "Tinggal buktiin StudioMCP: buka Studio, aktifkan MCP, klik Tes StudioMCP.".to_string()
     } else if ts_connected && !tailnet_bound {
         "Bridge belum dengar di alamat Tailscale. Tutup Gamerz versi lama kalau masih terbuka; watcher akan coba lagi sendiri.".to_string()
+    } else if !serve_ok {
+        "Tinggal HTTPS-nya: Gamerz lagi mengaktifkan tailscale serve otomatis. Kalau tetap gagal, klik Aktifkan serve dan baca pesannya.".to_string()
     } else {
         "Tinggal hubungkan Tailscale biar Muse bisa masuk.".to_string()
     };
@@ -1119,6 +1396,9 @@ fn build_ui_state(state: &AppState) -> UiState {
         magic_dns: tailnet.magic_dns.clone(),
         tailnet_ips: tailnet.ips.iter().map(|i| i.to_string()).collect(),
         serve_command: format!("tailscale serve --bg http://127.0.0.1:{BRIDGE_PORT}"),
+        serve_state: serve.state.clone(),
+        serve_detail: serve.detail.clone(),
+        https_url: serve.https_url.clone(),
         activity,
         last_request_at: last_request,
     }
@@ -1284,38 +1564,14 @@ fn do_action(action: String) -> Result<String, String> {
 }
 
 /// Aktifkan `tailscale serve` supaya bridge bisa diakses HTTPS di
-/// alamat MagicDNS. Token tetap wajib; serve hanya soal jalur aman.
+/// alamat MagicDNS. Otomatis juga dijalankan startup/watcher; tombol
+/// ini hanya percobaan manual. Token tetap wajib.
 #[tauri::command]
-async fn enable_serve() -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let cli = tailscale_cli().ok_or("Tailscale belum terpasang.")?;
-        let out = Command::new(&cli)
-            .args([
-                "serve",
-                "--bg",
-                &format!("http://127.0.0.1:{BRIDGE_PORT}"),
-            ])
-            .output()
-            .map_err(|e| e.to_string())?;
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        if out.status.success() {
-            Ok(format!(
-                "Serve aktif. Bridge sekarang bisa diakses HTTPS lewat alamat MagicDNS Mac ini. {}",
-                text.trim()
-            ))
-        } else {
-            Err(format!(
-                "Serve gagal: {}. Mungkin HTTPS/MagicDNS belum diaktifkan di admin console Tailscale (DNS > Enable HTTPS).",
-                text.trim()
-            ))
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?
+async fn enable_serve(state: tauri::State<'_, Arc<AppState>>) -> Result<String, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || ensure_serve(&st))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 // ---------------------------------------------------------------- run
@@ -1341,6 +1597,8 @@ pub fn run() {
                 mcp_ok_at: Mutex::new(None),
                 mcp: Mutex::new(None),
                 mcp_initialized: AtomicBool::new(false),
+                serve: Mutex::new(ServeStatus::default()),
+                serve_lock: Mutex::new(()),
             });
             let token = state.load_or_create_token();
             *lock(&state.token) = token;
@@ -1349,6 +1607,11 @@ pub fn run() {
             // walau Tailscale baru nyambung sesudah Gamerz dibuka.
             let _ = start_bridge(&state);
             spawn_bridge_watcher(state.clone());
+            // HTTPS langsung diaktifkan sendiri, tanpa terminal.
+            let serve_state = state.clone();
+            std::thread::spawn(move || {
+                let _ = ensure_serve(&serve_state);
+            });
             app.manage(state);
             Ok(())
         })
@@ -1449,6 +1712,39 @@ mod tests {
         assert_eq!(find_header_end(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"), Some((23, 4)));
         assert_eq!(find_header_end(b"GET / HTTP/1.1\nHost: x\n\n"), Some((22, 2)));
         assert_eq!(find_header_end(b"GET / HTTP/1.1\r\nHost: x\r\n"), None);
+    }
+
+    #[test]
+    fn serve_status_parse() {
+        let v = json!({
+            "TCP": {"443": {"HTTPS": true}},
+            "Web": {
+                "dreampro.tail0d646d.ts.net:443": {
+                    "Handlers": {"/": {"Proxy": "http://127.0.0.1:8765"}}
+                }
+            }
+        });
+        assert_eq!(
+            serve_https_url(&v).as_deref(),
+            Some("https://dreampro.tail0d646d.ts.net")
+        );
+        assert_eq!(serve_https_url(&json!({})), None);
+        let other = json!({"Web": {"x.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:9999"}}}}});
+        assert_eq!(serve_https_url(&other), None);
+    }
+
+    #[test]
+    fn watcher_anti_flapping() {
+        let both = vec!["127.0.0.1:8765".to_string(), "100.123.58.86:8765".to_string()];
+        let local_only = vec!["127.0.0.1:8765".to_string()];
+        // Deteksi tailnet sesaat kosong: jangan restart/buang listener.
+        assert!(!bridge_restart_needed(&both, &local_only, 0));
+        // Tailnet terdeteksi tapi belum didengarkan: restart.
+        assert!(bridge_restart_needed(&local_only, &both, 0));
+        // Sehat: tidak restart. Probe gagal 2x: restart.
+        assert!(!bridge_restart_needed(&both, &both, 1));
+        assert!(bridge_restart_needed(&both, &both, 2));
+        assert!(bridge_restart_needed(&[], &both, 0));
     }
 
     #[test]
